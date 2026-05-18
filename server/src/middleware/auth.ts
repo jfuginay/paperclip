@@ -4,7 +4,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentApiKeys, agents, authUsers, companies, companyMemberships, instanceUserRoles } from "@paperclipai/db";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
-import type { DeploymentMode } from "@paperclipai/shared";
+import { isUuidLike, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
 import { boardAuthService } from "../services/board-auth.js";
@@ -33,7 +33,23 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           }
         : { type: "none", source: "none" };
 
-    const runIdHeader = req.header("x-paperclip-run-id");
+    // X-Paperclip-Run-Id feeds three UUID-typed columns: activity_log.run_id,
+    // issue_comments.created_by_run_id, and heartbeat_runs.id. A non-UUID
+    // value (e.g. a slug like "run-cli-1779133165-96338") surfaces as
+    // PostgresError 22P02 → HTTP 500 with inconsistent persistence: PATCH
+    // commits before the post-commit activity-log insert throws, while POST
+    // /comments fails inside the transaction and silently drops the row.
+    // Drop the attribution at the boundary so good mutations don't blow up
+    // on a bad audit-trail tag. See #1136.
+    const rawRunIdHeader = req.header("x-paperclip-run-id");
+    const runIdHeader =
+      rawRunIdHeader && isUuidLike(rawRunIdHeader) ? rawRunIdHeader : undefined;
+    if (rawRunIdHeader && !runIdHeader) {
+      logger.warn(
+        { method: req.method, url: req.originalUrl, runIdHeader: rawRunIdHeader },
+        "Dropped non-UUID X-Paperclip-Run-Id header; activity-log attribution will be null",
+      );
+    }
 
     const authHeader = req.header("authorization");
     if (!authHeader?.toLowerCase().startsWith("bearer ")) {
